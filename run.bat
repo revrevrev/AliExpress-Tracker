@@ -1,0 +1,2 @@
+python aliexpress_parser.py
+pause

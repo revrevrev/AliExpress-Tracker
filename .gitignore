@@ -1,0 +1,22 @@
+# Google OAuth credentials and tokens — NEVER commit these
+credentials.json
+token.json
+
+# Log files
+*.log
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+
+# Virtual environments
+venv/
+.venv/
+env/
+
+# IDE files
+.vscode/
+.idea/
