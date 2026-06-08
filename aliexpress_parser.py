@@ -158,23 +158,56 @@ def main():
             elif "transit" in lower_text: status = "In Transit"
             elif "shipped" in lower_text: status = "Shipped"
 
+        def _is_valid_item_token(tok):
+            """Returns True if tok looks like a real product name (not junk)."""
+            ll = tok.lower()
+            if len(tok) < 10: return False
+            if not re.search(r'[a-zA-Z]', tok): return False
+            if re.search(r'^(x\d+|\d+x|₪\s*\d+\.\d+|\$\s*\d+\.\d+)$', ll): return False
+            # Skip SKU/variant codes like "CCX-708-2020" or "20*20cm"
+            if re.search(r'^\w{2,6}-\d', tok) or re.search(r'\d+[*x]\d+', ll): return False
+            # Skip package/order tracking IDs (AE040432246, AP00819..., 1120918...)
+            if re.search(r'^[A-Z]{2}\d{9,14}[A-Z]*$', tok) or re.search(r'^\d{14,16}$', tok): return False
+            # Skip template variables like $item.skuNew
+            if tok.startswith('$'): return False
+            # Skip address/footer lines
+            if any(x in ll for x in ['ship to', 'alibaba.com', 'c/o 26', 'times square',
+                                      'hong kong', 'singapore e-commerce']): return False
+            # Skip color-only tokens (ALL_CAPS short words like "SKY BLUE", "RED")
+            if re.match(r'^[A-Z][A-Z ]{3,}$', tok): return False
+            return True
+
+        def _clean_item_name(raw):
+            """Strip leading bullet/dash/space from extracted item text."""
+            return re.sub(r'^[\.\-\>\s]+', '', raw.strip())
+
         item_names = []
         for img in soup.find_all('img'):
             alt = img.get('alt', '').strip()
             if alt and len(alt) > 10 and not any(x in alt.lower() for x in ["logo", "icon", "spacer", "aliexpress", "image"]):
-                if alt not in item_names: item_names.append(alt)
+                cleaned = _clean_item_name(alt)
+                if cleaned not in item_names: item_names.append(cleaned)
 
         if not item_names:
             for a in soup.find_all('a', href=True):
                 href = a['href']
-                link_text = a.get_text(separator=' ', strip=True)
-                if ('/item/' in href or '/product/' in href or 'tradeOrderId=' in href) and len(link_text) > 10:
-                    if not any(x in link_text.lower() for x in ["view order", "track", "center", "confirm"]):
-                        if link_text not in item_names: item_names.append(link_text)
+                if not ('/item/' in href or '/product/' in href or 'tradeOrderId=' in href):
+                    continue
+                link_text = _clean_item_name(a.get_text(separator=' ', strip=True))
+                # Extract just the product name part: everything up to the first "..."
+                # (AliExpress truncates product names with "..." in these links)
+                m = re.search(r'^(.*?\.\.\.)', link_text)
+                if m:
+                    link_text = m.group(1).strip()
+                else:
+                    # No truncation marker — strip trailing quantity/variant junk (e.g. "x1 . .")
+                    link_text = re.sub(r'\s+x\d+.*$', '', link_text, flags=re.IGNORECASE).strip()
+                if not _is_valid_item_token(link_text): continue
+                if any(x in link_text.lower() for x in ["view order", "track", "center", "confirm"]): continue
+                if link_text not in item_names: item_names.append(link_text)
 
         if not item_names:
             # Try to isolate just the "Package details" ... "Ship to" section.
-            # This avoids picking up body text / address lines as item names.
             section_text = soup.get_text(separator='|', strip=True)
             lower_section = section_text.lower()
             pkg_start = lower_section.find('package details')
@@ -186,25 +219,11 @@ def main():
             else:
                 pkg_section_chunks = None  # fall through to full-text scan
 
-            def _is_valid_item_token(tok):
-                ll = tok.lower()
-                if len(tok) < 10: return False
-                if not re.search(r'[a-zA-Z]', tok): return False
-                if re.search(r'^(x\d+|\d+x|₪\s*\d+\.\d+|\$\s*\d+\.\d+)$', ll): return False
-                # Skip SKU/variant codes like "CCX-708-2020" or "20*20cm"
-                if re.search(r'^\w{2,6}-\d', tok) or re.search(r'\d+[*x]\d+', ll): return False
-                # Skip package/order tracking IDs (e.g. "AE040432246", "1120918547607204")
-                if re.search(r'^[A-Z]{2}\d{9,14}[A-Z]*$', tok) or re.search(r'^\d{14,16}$', tok): return False
-                # Skip single words that look like color names (ALL_CAPS short words)
-                if re.match(r'^[A-Z][A-Z ]{3,}$', tok): return False
-                return True
-
             if pkg_section_chunks is not None:
-                skip_phrases = ['package details']
                 for tok in pkg_section_chunks:
-                    if tok.lower() in skip_phrases: continue
+                    if tok.lower() == 'package details': continue
                     if not _is_valid_item_token(tok): continue
-                    clean_tok = re.sub(r'^[\.\-\>]\s*', '', tok)
+                    clean_tok = _clean_item_name(tok)
                     if clean_tok not in item_names: item_names.append(clean_tok)
             else:
                 blacklist = [
@@ -219,7 +238,8 @@ def main():
                     "collected by", "left sorting center", "in transit", "out for delivery",
                     "delivery attempt", "customs", "delivery successful", "click below",
                     "you have", "packages on their way", "stay updated", "combined delivery",
-                    "download the app", "contact seller", "for your protection"
+                    "download the app", "contact seller", "for your protection",
+                    "alibaba.com", "c/o 26", "times square"
                 ]
                 lines = [t.strip() for t in soup.stripped_strings if t.strip()]
                 for line in lines:
@@ -227,9 +247,8 @@ def main():
                     if lower_line.startswith("hi ") or lower_line.startswith("dear "): continue
                     if any(b in lower_line for b in blacklist): continue
                     if not _is_valid_item_token(line): continue
-                    if re.search(r'^[A-Z]{2}\d{9,14}[A-Z]*$', line) or re.search(r'^\d{14,16}$', line): continue
                     if re.search(r'\d{2}:\d{2}', line) or re.search(r'\d{2}/\d{2}/\d{4}', line): continue
-                    clean_line = re.sub(r'^[\.\-\>]\s*', '', line)
+                    clean_line = _clean_item_name(line)
                     if clean_line not in item_names: item_names.append(clean_line)
 
         # Collect ALL valid item names (must contain a-z letter), up to 5 items
@@ -247,10 +266,13 @@ def main():
             logging.debug(" -> Action: Ignored (Item is Delivered).")
             continue
 
-        # Process each item separately. For multi-item package emails, items B/C/...
-        # must NOT match a record already claimed by item A (via tracking number),
-        # so we track which keys this email has already claimed.
+        # Process each item separately. Track which keys this email has claimed so
+        # multiple items from the same email don't compete for the same record.
         claimed_keys_this_email = set()
+        # When item[0] matches a primary record, record that record's tracking number.
+        # Items[1+] use this "canonical tracking" so they find the correct secondary slots
+        # even when this email carries an alternate carrier tracking number for the same package.
+        canonical_tracking_for_secondaries = None
 
         for item_idx, item_name in enumerate(items_to_process):
             logging.debug(f"  -> Item [{item_idx}]: [{item_name}]")
@@ -259,26 +281,73 @@ def main():
             for key, data in consolidated_items.items():
                 if key in claimed_keys_this_email:
                     continue
-                match_order = (order_id != "Unknown" and data["Order Id"] == order_id)
-                # Only match by tracking when there's a single item, or when no key has been
-                # claimed yet for this email (so the first item can still claim by tracking).
-                match_track = (
-                    tracking_number != "Unknown"
-                    and data["Package number"] == tracking_number
-                    and not claimed_keys_this_email
-                )
 
-                # --- WIDENED FUZZY MATCHING ---
-                match_item = False
-                if item_name != "Various Items" and data["Item"] != "Various Items":
-                    curr_is_orphan = (order_id == "Unknown" or tracking_number == "Unknown")
-                    exist_is_orphan = (data["Order Id"] == "Unknown" or data["Package number"] == "Unknown")
-                    if curr_is_orphan or exist_is_orphan:
+                # --- ORDER ID MATCH (always authoritative) ---
+                match_order = (order_id != "Unknown" and data["Order Id"] == order_id)
+
+                # --- TRACKING MATCH ---
+                # A record is "primary" if its Order Id is known (it was created as the
+                # first item in a package or from an order-level email).
+                # A record is "secondary" if Order Id=Unknown but Package number is known
+                # (it was created as items[1+] of a multi-item package email).
+                #
+                # item[0]: may only claim PRIMARY records by tracking.
+                # items[1+]: may only claim SECONDARY records by tracking + fuzzy name.
+                # This prevents item[0]'s tracking match from sweeping up the secondary
+                # slots and triggering an erroneous FUSE that deletes them.
+                is_secondary_slot = (data["Order Id"] == "Unknown" and data["Package number"] != "Unknown")
+
+                # For items[1+], use the canonical tracking learned from item[0]'s primary match.
+                # This allows linking secondary items to the correct slots even when this email
+                # carries an alternate carrier tracking number (AP00819... vs AE040383225).
+                effective_tracking = tracking_number
+                if item_idx > 0 and canonical_tracking_for_secondaries:
+                    effective_tracking = canonical_tracking_for_secondaries
+
+                if item_idx == 0:
+                    match_track = (
+                        tracking_number != "Unknown"
+                        and data["Package number"] == tracking_number
+                        and not is_secondary_slot  # only primary records
+                    )
+                else:
+                    # Secondary items match any record with (canonical) tracking + name similarity.
+                    # No is_secondary_slot restriction: once a secondary slot gets its own Order Id
+                    # (from its shipped email), it should still be findable by canonical tracking.
+                    match_track = False
+                    if (effective_tracking != "Unknown"
+                            and data["Package number"] == effective_tracking
+                            and item_name != "Various Items"
+                            and data["Item"] != "Various Items"):
                         c_curr = item_name.replace("...", "").strip().lower()
                         c_exist = data["Item"].replace("...", "").strip().lower()
                         if len(c_curr) >= 8 and len(c_exist) >= 8:
                             if c_curr.startswith(c_exist[:10]) or c_exist.startswith(c_curr[:10]):
-                                match_item = True
+                                match_track = True
+
+                # --- FUZZY NAME MATCH (orphan-linking) ---
+                # Used when at least one side has incomplete identification.
+                # Requires either the current email to have order/tracking info,
+                # but NOT for promotional emails (no order ID AND no tracking).
+                match_item = False
+                curr_has_identity = (order_id != "Unknown" or tracking_number != "Unknown")
+                if (curr_has_identity
+                        and item_name != "Various Items"
+                        and data["Item"] != "Various Items"):
+                    exist_is_orphan = (data["Order Id"] == "Unknown" or data["Package number"] == "Unknown")
+                    if exist_is_orphan:
+                        # Tracking must be consistent if both sides know it
+                        track_ok = (
+                            effective_tracking == "Unknown"
+                            or data["Package number"] == "Unknown"
+                            or data["Package number"] == effective_tracking
+                        )
+                        if track_ok:
+                            c_curr = item_name.replace("...", "").strip().lower()
+                            c_exist = data["Item"].replace("...", "").strip().lower()
+                            if len(c_curr) >= 8 and len(c_exist) >= 8:
+                                if c_curr.startswith(c_exist[:10]) or c_exist.startswith(c_curr[:10]):
+                                    match_item = True
 
                 if match_order or match_track or match_item:
                     if key not in matched_keys:
@@ -291,6 +360,24 @@ def main():
 
                 rec = consolidated_items[primary_key]
 
+                # Re-evaluate match type directly against the primary key record.
+                # (post-loop match_order/match_track reflect the last key iterated, not primary_key)
+                pk_match_order = (order_id != "Unknown" and rec["Order Id"] == order_id)
+                pk_is_secondary = (rec["Order Id"] == "Unknown" and rec["Package number"] != "Unknown")
+                pk_match_track = (
+                    item_idx == 0
+                    and tracking_number != "Unknown"
+                    and rec["Package number"] == tracking_number
+                    and not pk_is_secondary
+                )
+                # When item[0] matches by order_id or tracking, record that record's package
+                # number as the canonical tracking for this email's secondary items.
+                # This lets items[1+] find their slots even when the email carries an alternate
+                # carrier tracking number (AP00819... vs AE040383225).
+                if item_idx == 0 and (pk_match_order or pk_match_track):
+                    if rec["Package number"] != "Unknown":
+                        canonical_tracking_for_secondaries = rec["Package number"]
+
                 # Update status and Last update if this email is newer
                 try:
                     existing_dt = datetime.strptime(rec["Last update"], '%d/%m/%Y %H:%M')
@@ -301,9 +388,13 @@ def main():
                 except ValueError:
                     pass
 
-                # Fill in any Unknown fields regardless of date direction
+                # Fill in any Unknown fields regardless of date direction.
+                # Only fill Order Id when this is item[0] (email's order_id belongs to first item)
+                # or when the match was by order_id (confirmed to be this item's order).
+                # For item_idx > 0 with non-order match, the email's order_id is item[0]'s, not ours.
                 if rec["Order Id"] == "Unknown" and order_id != "Unknown":
-                    rec["Order Id"] = order_id
+                    if item_idx == 0 or pk_match_order:
+                        rec["Order Id"] = order_id
                 if rec["Item"] == "Various Items" and item_name != "Various Items":
                     rec["Item"] = item_name
                 if rec["Package number"] == "Unknown" and tracking_number != "Unknown":
@@ -313,9 +404,15 @@ def main():
                 if status == "Confirmed" and rec["Order date"] == "Unknown":
                     rec["Order date"] = email_date
 
-                if len(matched_keys) > 1:
-                    logging.debug(f"   -> FUSING stranded fragments {matched_keys[1:]} into primary key.")
-                    for frag_key in matched_keys[1:]:
+                # Fuse only fully-unidentified records (both Order Id AND Package are Unknown).
+                # Records with a known Order Id (even if Package is Unknown) are separate
+                # identified purchases and must not be collapsed into the primary record.
+                fuse_candidates = [k for k in matched_keys[1:]
+                                   if (consolidated_items[k]["Order Id"] == "Unknown"
+                                       and consolidated_items[k]["Package number"] == "Unknown")]
+                if fuse_candidates:
+                    logging.debug(f"   -> FUSING orphan fragments {fuse_candidates} into primary key.")
+                    for frag_key in fuse_candidates:
                         frag_data = consolidated_items[frag_key]
                         if rec["Order Id"] == "Unknown" and frag_data["Order Id"] != "Unknown":
                             rec["Order Id"] = frag_data["Order Id"]
@@ -360,6 +457,40 @@ def main():
     if not consolidated_items:
         print("\nAll parsed items from the last 30 days show as Delivered or Awaiting Confirmation.")
         return
+
+    # Post-processing: merge orphan records (Order Id=Unknown) into canonical records
+    # with matching item names. Handles combined-shipment emails (AP alternate carrier)
+    # that bundle items from multiple canonical packages, creating duplicate orphan rows.
+    orphan_keys = [k for k, v in list(consolidated_items.items())
+                   if v["Order Id"] == "Unknown" and v["Item"] != "Various Items"]
+    for orphan_key in orphan_keys:
+        if orphan_key not in consolidated_items:
+            continue
+        orphan = consolidated_items[orphan_key]
+        c_orphan = orphan["Item"].replace("...", "").strip().lower()
+        canon_key = None
+        for ck, cd in consolidated_items.items():
+            if ck == orphan_key or cd["Order Id"] == "Unknown" or cd["Item"] == "Various Items":
+                continue
+            c_canon = cd["Item"].replace("...", "").strip().lower()
+            if (len(c_orphan) >= 8 and len(c_canon) >= 8
+                    and (c_orphan.startswith(c_canon[:10]) or c_canon.startswith(c_orphan[:10]))):
+                canon_key = ck
+                break
+        if canon_key:
+            cd = consolidated_items[canon_key]
+            try:
+                dt_o = datetime.strptime(orphan["Last update"], '%d/%m/%Y %H:%M')
+                dt_c = datetime.strptime(cd["Last update"], '%d/%m/%Y %H:%M')
+                if dt_o > dt_c and orphan["Status"] != "Unknown":
+                    cd["Status"] = orphan["Status"]
+                    cd["Last update"] = orphan["Last update"]
+            except ValueError:
+                pass
+            if cd["Package number"] == "Unknown" and orphan["Package number"] != "Unknown":
+                cd["Package number"] = orphan["Package number"]
+            logging.debug(f"Post-dedup: merged orphan [{orphan_key}] into [{canon_key}]")
+            del consolidated_items[orphan_key]
 
     table_data = []
     for key, data in consolidated_items.items():
